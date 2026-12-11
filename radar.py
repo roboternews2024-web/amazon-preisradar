@@ -146,7 +146,7 @@ def main():
             for name,job in jobs.items():
                 try:
                     feeds[name]=job.result()
-                    statuses.append(name+": öffentlicher Feed gefunden")
+                    statuses.append(name+": öffentlicher Feed gefunden: "+feeds[name])
                 except Exception as exc:
                     statuses.append(name+": kein nutzbarer Feed – "+str(exc)[:120])
     for name,url in feeds.items():
