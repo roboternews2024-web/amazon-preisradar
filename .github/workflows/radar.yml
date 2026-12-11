@@ -1,0 +1,30 @@
+name: Amazon Preisradar
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - radar.py
+      - .github/workflows/radar.yml
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: amazon-preisradar
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Parser test
+        run: python3 radar.py --test
+      - name: Check public feeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 radar.py
