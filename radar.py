@@ -20,18 +20,22 @@ FEEDS = {
     "SnagZip Amazon DE": "https://snagzip.com/rss.xml?retailer=Amazon.de",
     "mydealz – neue Deals": "https://www.mydealz.de/rss/new?",
     "DealDoktor": "https://www.dealdoktor.de/feed/",
+    "Preisfehler aktuell": "https://preisfehler-aktuell.de/feed.xml",
+    "Aktuelle Preisfehler": "https://aktuelle-preisfehler.de/feed.xml",
+    "Dealarmy": "https://www.dealarmy.de/feed.php",
+    "Schnappradar": "https://schnappradar.de/feed.xml",
 }
 # Only discover explicitly advertised RSS/Atom links, not HTML product data.
 DISCOVERY = {
     "ListCheck24": "https://www.listcheck24.de/preis-alarm/",
     "Preisfehler aktuell": "https://preisfehler-aktuell.de/preisfehler-radar/",
     "TrackPin DE": "https://trackpin.co/de/deals",
-    "PirateDeals": "https://pirate-deals.com/preisfehler-heute/",
     "Preisfehlerradar": "https://preisfehlerradar.de/",
     "Aktuelle Preisfehler": "https://aktuelle-preisfehler.de/",
     "Dealarmy": "https://www.dealarmy.de/?haendler=amazon&sort=neu&tab=alle",
     "Schnappradar": "https://schnappradar.de/",
 }
+# PirateDeals discovery returned a guide feed, not a live deal feed; use ChatGPT web search instead.
 # RiverPrice explicitly prohibits automated access without permission.
 NOW = dt.datetime.now(dt.timezone.utc)
 MONEY = r"(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|EUR))"
