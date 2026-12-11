@@ -3,6 +3,11 @@ on:
   schedule:
     - cron: '3-58/5 * * * *'
   workflow_dispatch:
+    inputs:
+      run_searchapi_trial:
+        description: 'Eine SearchAPI-Testabfrage ausführen (nur Gratisguthaben)'
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -17,14 +22,30 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - name: Parser test
         run: python3 radar.py --test
-      - name: Check public feeds
+      - name: Restore historical price observations
+        uses: actions/cache/restore@v4
+        id: history
+        with:
+          path: .radar-state/history.json
+          key: radar-history-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: radar-history-v2-
+      - name: Check public feeds and optional APIs
         env:
           GH_TOKEN: ${{ github.token }}
+          CLAIR_API_KEY: ${{ secrets.CLAIR_API_KEY }}
+          SEARCHAPI_KEY: ${{ secrets.SEARCHAPI_KEY }}
+          RUN_SEARCHAPI_TRIAL: ${{ inputs.run_searchapi_trial }}
         run: python3 radar.py
+      - name: Save historical price observations
+        if: ${{ always() && hashFiles('.radar-state/history.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .radar-state/history.json
+          key: radar-history-v2-${{ github.run_id }}-${{ github.run_attempt }}
