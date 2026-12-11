@@ -6,6 +6,9 @@ import json
 import os
 import re
 import sys
+import statistics
+from pathlib import Path
+from urllib.parse import urlencode
 import urllib.request
 import urllib.error
 import urllib.robotparser
@@ -95,7 +98,119 @@ def entries(data):
             fields[k]=fields.get(k,"")+" "+value
         yield {k:v.strip() for k,v in fields.items()}
 
-def evaluate(f, source):
+HISTORY_FILE=Path(".radar-state/history.json")
+QUERIES=("Werkzeug","Haushalt","Elektronik","Bekleidung","Schuhe","Spielzeug","Sport","Garten","Drogerie","Bürobedarf","Autozubehör","Tierbedarf","Küche","Beleuchtung","Computer","Baumarkt")
+
+def load_history():
+    if not HISTORY_FILE.exists(): return {"observations":{},"slots":{}}
+    data=json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    if not isinstance(data.get("observations"),dict) or not isinstance(data.get("slots"),dict):
+        raise ValueError("Ungültiger gespeicherter Verlauf")
+    return data
+
+def save_history(state):
+    # Only public price observations and request markers; never keys, raw API data or personal details.
+    cutoff=(NOW.date()-dt.timedelta(days=90)).isoformat()
+    rows=state["observations"]
+    for key in list(rows):
+        rows[key]={day:p for day,p in rows[key].items() if day>=cutoff}
+        if not rows[key]: del rows[key]
+    if len(rows)>20000:
+        ordered=sorted(rows,key=lambda k:max(rows[k]),reverse=True)
+        state["observations"]={k:rows[k] for k in ordered[:20000]}
+    state["slots"]={k:v for k,v in state["slots"].items() if v[:10]>=cutoff}
+    HISTORY_FILE.parent.mkdir(exist_ok=True)
+    tmp=HISTORY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state,separators=(",",":")),encoding="utf-8")
+    tmp.replace(HISTORY_FILE)
+
+def observe(state, lane, asin, price):
+    if not re.fullmatch(r"[A-Z0-9]{10}",asin) or not isinstance(price,(int,float)) or isinstance(price,bool) or not 0<price<1000000:
+        return None
+    day=NOW.date().isoformat()
+    rows=state["observations"].setdefault(lane+":"+asin,{})
+    old=[p for d,p in rows.items() if d<day and d>=(NOW.date()-dt.timedelta(days=90)).isoformat()]
+    # Minimum three distinct days. No UVP or advertised reference enters the baseline.
+    reference=statistics.median(old) if len(old)>=3 else None
+    rows[day]=min(price,rows.get(day,price))
+    if reference and price<=0.3*reference:
+        return round(reference,2),len(old)
+    return None
+
+def request_json(host,path,params,key):
+    # No credential in URL, no redirects to another origin.
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self,*args,**kwargs): return None
+    req=urllib.request.Request(host+path+"?"+urlencode(params),headers={"Authorization":"Bearer "+key,"Accept":"application/json","User-Agent":"Amazon-Preisradar/1.0"})
+    with urllib.request.build_opener(NoRedirect()).open(req,timeout=20) as response:
+        return json.loads(response.read(2_000_000))
+
+def product_row(row,provider):
+    if not isinstance(row,dict): return None
+    asin=row.get("asin")
+    if not isinstance(asin,str) or not re.fullmatch(r"[A-Z0-9]{10}",asin): return None
+    url=row.get("url" if provider=="Clair" else "link","")
+    if urlsplit(url).hostname not in ("www.amazon.de","amazon.de"): return None
+    price=row.get("price" if provider=="Clair" else "extracted_price")
+    if not isinstance(price,(int,float)) or isinstance(price,bool) or not 0<price<1000000: return None
+    if provider=="Clair" and (row.get("currency")!="EUR" or row.get("sponsored") or row.get("coupon")): return None
+    if provider=="SearchAPI" and not re.search(r"€|\bEUR\b",str(row.get("price",""))): return None
+    previous=row.get("original_price" if provider=="Clair" else "extracted_original_price")
+    if not isinstance(previous,(int,float)) or isinstance(previous,bool) or previous<=price: previous=None
+    return asin,price,previous
+
+def api_discovery(state,statuses):
+    # Strictly optional: only free-tier keys, no paid signup.
+    # Clair: one request per six-hour slot, at most 124 scheduled requests/month.
+    # SearchAPI: one request per explicitly launched workflow, not on recurring schedule.
+    event=os.environ.get("GITHUB_EVENT_NAME","")
+    key=os.environ.get("CLAIR_API_KEY","")
+    slot=NOW.date().isoformat()+"T"+str(NOW.hour//6)
+    if not key:
+        statuses.append("Clair: deaktiviert (kostenloser API-Schlüssel fehlt)")
+    elif event=="schedule" and state["slots"].get("clair")!=slot:
+        state["slots"]["clair"]=slot
+        save_history(state)
+        try:
+            query=QUERIES[(NOW.date().toordinal()*4+NOW.hour//6)%len(QUERIES)]
+            data=request_json("https://api.clair.im","/v1/amazon/search",{"q":query,"country":"de","condition":"new","deals":"all_discounts","page":1},key)
+            rows=data["results"]
+            n=0; drops=0
+            for row in rows:
+                item=product_row(row,"Clair")
+                if not item: continue
+                asin,price,previous=item
+                # Search rows have no reliable seller. Separate lane; never alert as Amazon-direct.
+                change=observe(state,"clair-search-unverified",asin,price)
+                n+=1
+                if change or (previous and price<=previous*0.3):
+                    drops+=1
+                    statuses.append(f"Clair: ungeprüfter Kandidat {asin}, {price:.2f} EUR, Verkäufer/Verfügbarkeit nicht bestätigt; https://www.amazon.de/dp/{asin}")
+            statuses.append(f"Clair: {query}, {n} Preisbeobachtungen, {drops} ungeprüfte Kandidaten")
+        except Exception as exc:
+            statuses.append("Clair: Abruf fehlgeschlagen ("+type(exc).__name__+")")
+    else:
+        statuses.append("Clair: nächster 6-Stunden-Zeitslot oder kein planmäßiger Lauf")
+    key=os.environ.get("SEARCHAPI_KEY","")
+    if not key:
+        statuses.append("SearchAPI: deaktiviert (Test-API-Schlüssel fehlt)")
+    elif event=="workflow_dispatch" and os.environ.get("RUN_SEARCHAPI_TRIAL")=="true":
+        try:
+            data=request_json("https://www.searchapi.io","/api/v1/search",{"engine":"amazon_deals","amazon_domain":"amazon.de","discount_min":70,"page":1},key)
+            n=0
+            for row in data["deals"]:
+                item=product_row(row,"SearchAPI")
+                if not item: continue
+                asin,price,previous=item
+                n+=1
+                statuses.append(f"SearchAPI: ungeprüfter Kandidat {asin}, {price:.2f} EUR, Verkäufer/Verfügbarkeit nicht bestätigt; https://www.amazon.de/dp/{asin}")
+            statuses.append(f"SearchAPI: {n} Kandidaten, keine automatische Folgeabfrage")
+        except Exception as exc:
+            statuses.append("SearchAPI: Abruf fehlgeschlagen ("+type(exc).__name__+")")
+    else:
+        statuses.append("SearchAPI: nur manuelle Testabfrage zum Schutz des einmaligen Guthabens")
+
+def evaluate(f, source, state=None):
     title=clean(f.get("title",""))
     text=clean(title+" "+" ".join(f.get(k,"") for k in ("description","summary","content")))
     if re.search(r"\b(?:warehouse|gebraucht|refurbished|renewed|b-ware|generalüberholt|spar-abo|coupon|gutschein)\b",text,re.I):
@@ -103,10 +218,17 @@ def evaluate(f, source):
     pair=re.search(MONEY+r"\s*(?:statt|from|vorher|zuvor|was)\s*[:(]?\s*"+MONEY,text,re.I)
     if not pair:
         pair=re.search(MONEY+r"\s*\(\s*(?:statt|was|vorher)\s*"+MONEY,text,re.I)
-    if not pair: return None
-    a,b,c,d=pair.groups()
-    price,previous=[float(x.replace(",",".")) for x in (a or b,c or d)]
-    if not 0<price<previous or (1-price/previous)*100<70: return None
+    previous=None
+    if pair:
+        a,b,c,d=pair.groups()
+        price,previous=[float(x.replace(",",".") ) for x in (a or b,c or d)]
+    else:
+        # Explicit current price only; do not interpret arbitrary prices in titles.
+        p=re.search(r"(?:aktueller preis|jetzt|current price|now)\s*:?\s*"+MONEY,text,re.I)
+        if not p: return None
+        a,b=p.groups()
+        price=float((a or b).replace(",","."))
+    if not 0<price<1000000: return None
     match=ASIN.search(" ".join(f.values()))
     if not match: return None
     asin=match.group(1).upper()
@@ -124,6 +246,14 @@ def evaluate(f, source):
                 recent=dt.timedelta(minutes=-5)<=NOW-stamp<=dt.timedelta(minutes=30)
                 break
             except (ValueError,TypeError,OverflowError): pass
+    # Own baseline uses only current prices with seller, condition, availability and recency evidence.
+    # Keep each source separate to avoid combining different offers.
+    own=observe(state,"feed-"+source,asin,price) if state is not None and all((direct,new,available,recent)) else None
+    if own:
+        previous,days=own
+        history=True
+        source += f" (eigener Median, {days} Beobachtungstage)"
+    if previous is None or not 0<price<previous or (1-price/previous)*100<70: return None
     checks=dict(seller=direct,new=new,availability=available,historical_price=history,recent=recent)
     return dict(asin=asin,title=title[:160],price=price,previous=previous,discount=round((1-price/previous)*100,1),source=source,checks=checks,complete=all(checks.values()))
 
@@ -140,6 +270,7 @@ def main():
     candidates={}
     statuses=[]
     successful=0
+    state=load_history()
     feeds=dict(FEEDS)
     # Probe unknown feed availability once per hour and on manual/push tests.
     # Parallelize across distinct hosts, never retry a blocked host.
@@ -162,7 +293,7 @@ def main():
                 # General deal feeds must explicitly reference Amazon Germany.
                 if name not in ("CamelCamelCamel DE Preisstürze","CamelCamelCamel DE beliebt","SnagZip Amazon DE") and not re.search(r"(?:https?://(?:www\.)?amazon\.de/)", " ".join(f.values()),re.I):
                     continue
-                d=evaluate(f,name)
+                d=evaluate(f,name,state)
                 if d:
                     hits+=1
                     old=candidates.get(d["asin"])
@@ -170,6 +301,9 @@ def main():
             statuses.append(f"{name}: {len(items)} Einträge, {hits} Kandidaten")
         except Exception as exc:
             statuses.append(f"{name}: FEHLER {type(exc).__name__}: {str(exc)[:120]}")
+    api_discovery(state,statuses)
+    save_history(state)
+    statuses.append(f"Eigener Verlauf: {len(state['observations'])} quellenspezifische Artikelreihen")
     lines=["# Amazon Preisradar",NOW.isoformat(),"## Quellen",*statuses,"## Kandidaten – nicht live bei Amazon verifiziert"]
     lines.extend(report(d)+" | "+str(d["checks"]) for d in candidates.values())
     if not candidates: lines.append("Keine auswertbaren Kandidaten.")
@@ -200,7 +334,13 @@ def test():
     p=FeedLinks()
     p.feed('<link rel="alternate" type="application/rss+xml" href="/feed/">')
     assert p.urls==["/feed/"]
-    print("Parser-Selbsttest erfolgreich")
+    h={"observations":{},"slots":{}}
+    h["observations"]["test:B012345678"]={(NOW.date()-dt.timedelta(days=i)).isoformat():100 for i in (1,2,3)}
+    assert observe(h,"test","B012345678",20)==(100,3)
+    assert observe(h,"other","B012345678",20) is None
+    assert product_row({"asin":"B012345678","url":"https://www.amazon.de/dp/B012345678","price":12,"currency":"EUR"},"Clair")==("B012345678",12,None)
+    assert product_row({"asin":"B012345678","url":"https://www.amazon.com/dp/B012345678","price":12,"currency":"USD"},"Clair") is None
+    print("Parser- und Verlaufs-Selbsttest erfolgreich")
 
 if __name__=="__main__":
     test() if "--test" in sys.argv else main()
