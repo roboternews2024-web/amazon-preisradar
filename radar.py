@@ -7,6 +7,10 @@ import os
 import re
 import sys
 import urllib.request
+import urllib.error
+import urllib.robotparser
+from urllib.parse import urljoin, urlsplit
+from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
@@ -14,7 +18,21 @@ FEEDS = {
     "CamelCamelCamel DE Preisstürze": "https://de.camelcamelcamel.com/top_drops/feed?",
     "CamelCamelCamel DE beliebt": "https://de.camelcamelcamel.com/popular.xml?deal=1",
     "SnagZip Amazon DE": "https://snagzip.com/rss.xml?retailer=Amazon.de",
+    "mydealz – neue Deals": "https://www.mydealz.de/rss/new?",
+    "DealDoktor": "https://www.dealdoktor.de/feed/",
 }
+# Only discover explicitly advertised RSS/Atom links, not HTML product data.
+DISCOVERY = {
+    "ListCheck24": "https://www.listcheck24.de/preis-alarm/",
+    "Preisfehler aktuell": "https://preisfehler-aktuell.de/preisfehler-radar/",
+    "TrackPin DE": "https://trackpin.co/de/deals",
+    "PirateDeals": "https://pirate-deals.com/preisfehler-heute/",
+    "Preisfehlerradar": "https://preisfehlerradar.de/",
+    "Aktuelle Preisfehler": "https://aktuelle-preisfehler.de/",
+    "Dealarmy": "https://www.dealarmy.de/?haendler=amazon&sort=neu&tab=alle",
+    "Schnappradar": "https://schnappradar.de/",
+}
+# RiverPrice explicitly prohibits automated access without permission.
 NOW = dt.datetime.now(dt.timezone.utc)
 MONEY = r"(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|EUR))"
 ASIN = re.compile(r"(?:/dp/|/gp/product/|/product/)([A-Z0-9]{10})(?:[/?#\"<\s]|$)", re.I)
@@ -26,6 +44,40 @@ def get(url):
     request = urllib.request.Request(url, headers={"User-Agent":"Amazon-Preisradar-RSS/1.0","Accept":"application/rss+xml, application/atom+xml, application/xml, text/xml"})
     with urllib.request.urlopen(request, timeout=15) as response:
         return response.read(2_000_000)
+
+class FeedLinks(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.urls=[]
+    def handle_starttag(self, tag, attrs):
+        a=dict(attrs)
+        if tag=="link" and "alternate" in (a.get("rel") or "").lower().split() and (a.get("type") or "").lower() in ("application/rss+xml","application/atom+xml") and a.get("href"):
+            self.urls.append(a["href"])
+
+def discover(page):
+    parts=urlsplit(page)
+    root=parts.scheme+"://"+parts.netloc
+    robot=urllib.robotparser.RobotFileParser()
+    try:
+        robot.parse(get(root+"/robots.txt").decode("utf-8","replace").splitlines())
+    except urllib.error.HTTPError as exc:
+        if exc.code!=404: raise
+        robot.parse([])
+    agent="Amazon-Preisradar-RSS"
+    if not robot.can_fetch(agent,page) or robot.crawl_delay(agent) or robot.request_rate(agent):
+        raise ValueError("robots.txt untersagt oder begrenzt automatisierte Prüfung")
+    req=urllib.request.Request(page,headers={"User-Agent":agent+"/1.0","Accept":"text/html"})
+    with urllib.request.urlopen(req,timeout=8) as response:
+        if urlsplit(response.geturl()).netloc!=parts.netloc:
+            raise ValueError("Weiterleitung auf anderen Host")
+        p=FeedLinks()
+        p.feed(response.read(400_000).decode("utf-8","replace"))
+    for link in p.urls:
+        target=urljoin(page,link)
+        q=urlsplit(target)
+        if q.scheme=="https" and q.netloc==parts.netloc and robot.can_fetch(agent,target):
+            return target
+    raise ValueError("Kein öffentlich angekündigter RSS/Atom-Feed")
 
 def entries(data):
     root = ET.fromstring(data)
@@ -84,12 +136,28 @@ def main():
     candidates={}
     statuses=[]
     successful=0
-    for name,url in FEEDS.items():
+    feeds=dict(FEEDS)
+    # Probe unknown feed availability once per hour and on manual/push tests.
+    # Parallelize across distinct hosts, never retry a blocked host.
+    if NOW.minute<8 or os.environ.get("GITHUB_EVENT_NAME") in ("push","workflow_dispatch"):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            jobs={name:pool.submit(discover,url) for name,url in DISCOVERY.items()}
+            for name,job in jobs.items():
+                try:
+                    feeds[name]=job.result()
+                    statuses.append(name+": öffentlicher Feed gefunden")
+                except Exception as exc:
+                    statuses.append(name+": kein nutzbarer Feed – "+str(exc)[:120])
+    for name,url in feeds.items():
         try:
             items=list(entries(get(url)))
             successful+=1
             hits=0
             for f in items:
+                # General deal feeds must explicitly reference Amazon Germany.
+                if name not in ("CamelCamelCamel DE Preisstürze","CamelCamelCamel DE beliebt","SnagZip Amazon DE") and not re.search(r"(?:https?://(?:www\.)?amazon\.de/)", " ".join(f.values()),re.I):
+                    continue
                 d=evaluate(f,name)
                 if d:
                     hits+=1
@@ -125,6 +193,9 @@ def test():
     f["title"]="Test 80,00 € statt 100,00 €"
     assert evaluate(f,"Test") is None
     assert len(list(entries(b"<rss><channel><item><title>Test</title></item></channel></rss>")))==1
+    p=FeedLinks()
+    p.feed('<link rel="alternate" type="application/rss+xml" href="/feed/">')
+    assert p.urls==["/feed/"]
     print("Parser-Selbsttest erfolgreich")
 
 if __name__=="__main__":
